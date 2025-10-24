@@ -43,17 +43,29 @@ func (cr *TenantConfigReloader) ReloadTenantConfig() error {
 		return fmt.Errorf("tenant config validation failed: %v", err)
 	}
 
+	// Validate the new routing configuration
+	if err := cr.validateRoutingConfig(&newCfg.Routing); err != nil {
+		return fmt.Errorf("routing config validation failed: %v", err)
+	}
+
 	// Apply the new tenant configuration
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
 
 	oldTenantCfg := cr.processor.cfg.Tenant
+	oldRoutingCfg := cr.processor.cfg.Routing
+
 	if err := cr.applyTenantConfig(&newCfg.Tenant); err != nil {
 		return fmt.Errorf("failed to apply new tenant config: %v", err)
 	}
 
-	log.Info("Tenant configuration reloaded successfully")
+	if err := cr.applyRoutingConfig(&newCfg.Routing); err != nil {
+		return fmt.Errorf("failed to apply new routing config: %v", err)
+	}
+
+	log.Info("Tenant and routing configuration reloaded successfully")
 	cr.logTenantConfigChanges(&oldTenantCfg, &newCfg.Tenant)
+	cr.logRoutingConfigChanges(&oldRoutingCfg, &newCfg.Routing)
 
 	return nil
 }
@@ -82,6 +94,25 @@ func (cr *TenantConfigReloader) validateTenantConfig(tenantCfg *struct {
 		if _, err := regexp.Compile(matcher.RegexStr); err != nil {
 			return fmt.Errorf("invalid regex for '%s': %v", matcher.Name, err)
 		}
+	}
+
+	return nil
+}
+
+// validateRoutingConfig validates the new routing configuration
+func (cr *TenantConfigReloader) validateRoutingConfig(routingCfg *struct {
+	Label       string            `yaml:"label"`
+	LabelRemove bool              `yaml:"label_remove"`
+	TargetMap   map[string]string `yaml:"target_map"`
+}) error {
+	// Routing is optional, so empty config is valid
+	if routingCfg.Label == "" {
+		return nil
+	}
+
+	// If routing label is set but target_map is empty, log a warning
+	if len(routingCfg.TargetMap) == 0 {
+		log.Warn("Routing label is configured but target_map is empty")
 	}
 
 	return nil
@@ -143,6 +174,23 @@ func (cr *TenantConfigReloader) applyTenantConfig(newTenantCfg *struct {
 	for i, matcher := range LabelValueRegex {
 		log.Debugf("  Active matcher [%d]: %s -> %s", i, matcher.Name, matcher.Regex.String())
 	}
+
+	return nil
+}
+
+// applyRoutingConfig applies the new routing configuration to the processor
+func (cr *TenantConfigReloader) applyRoutingConfig(newRoutingCfg *struct {
+	Label       string            `yaml:"label"`
+	LabelRemove bool              `yaml:"label_remove"`
+	TargetMap   map[string]string `yaml:"target_map"`
+}) error {
+	// Update processor routing configuration
+	cr.processor.cfg.Routing.Label = newRoutingCfg.Label
+	cr.processor.cfg.Routing.LabelRemove = newRoutingCfg.LabelRemove
+	cr.processor.cfg.Routing.TargetMap = newRoutingCfg.TargetMap
+
+	log.Debugf("Applied routing config - Label: %s, LabelRemove: %t, TargetMap entries: %d",
+		newRoutingCfg.Label, newRoutingCfg.LabelRemove, len(newRoutingCfg.TargetMap))
 
 	return nil
 }
@@ -302,5 +350,89 @@ func labelMatchersEqual(a, b []LabelMatcher) bool {
 		}
 	}
 	log.Debugf("Label matchers are equal (%d matchers)", len(a))
+	return true
+}
+
+// logRoutingConfigChanges logs the differences between old and new routing configurations
+func (cr *TenantConfigReloader) logRoutingConfigChanges(oldCfg, newCfg *struct {
+	Label       string            `yaml:"label"`
+	LabelRemove bool              `yaml:"label_remove"`
+	TargetMap   map[string]string `yaml:"target_map"`
+}) {
+	changes := []string{}
+
+	if oldCfg.Label != newCfg.Label {
+		changes = append(changes, fmt.Sprintf("label: %s -> %s", oldCfg.Label, newCfg.Label))
+	}
+
+	if oldCfg.LabelRemove != newCfg.LabelRemove {
+		changes = append(changes, fmt.Sprintf("label_remove: %t -> %t", oldCfg.LabelRemove, newCfg.LabelRemove))
+	}
+
+	if !targetMapsEqual(oldCfg.TargetMap, newCfg.TargetMap) {
+		changes = append(changes, "target_map: updated")
+		cr.logTargetMapChanges(oldCfg.TargetMap, newCfg.TargetMap)
+	}
+
+	if len(changes) > 0 {
+		log.Infof("Routing configuration changes detected: %s", strings.Join(changes, ", "))
+	} else {
+		log.Info("Routing configuration reloaded with no functional changes")
+	}
+}
+
+// logTargetMapChanges provides detailed logging of target map changes
+func (cr *TenantConfigReloader) logTargetMapChanges(oldMap, newMap map[string]string) {
+	log.Info("=== Target Map Changes ===")
+
+	// Check for removed entries
+	for key, url := range oldMap {
+		if _, exists := newMap[key]; !exists {
+			log.Warnf("  REMOVED mapping: %s -> %s", key, url)
+		}
+	}
+
+	// Check for added entries
+	for key, url := range newMap {
+		if _, exists := oldMap[key]; !exists {
+			log.Infof("  ADDED mapping: %s -> %s", key, url)
+		}
+	}
+
+	// Check for modified entries
+	for key, newURL := range newMap {
+		if oldURL, exists := oldMap[key]; exists && oldURL != newURL {
+			log.Infof("  MODIFIED mapping: %s", key)
+			log.Infof("    OLD URL: %s", oldURL)
+			log.Infof("    NEW URL: %s", newURL)
+		}
+	}
+
+	// Log summary
+	log.Infof("Target map summary: %d old -> %d new entries", len(oldMap), len(newMap))
+
+	// Log the final target map
+	if len(newMap) > 0 {
+		log.Debug("Active target mappings after reload:")
+		for key, url := range newMap {
+			log.Debugf("  - %s: %s", key, url)
+		}
+	} else {
+		log.Info("No target mappings configured after reload (will use default target)")
+	}
+
+	log.Info("=== End Target Map Changes ===")
+}
+
+// targetMapsEqual compares two target maps
+func targetMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, valA := range a {
+		if valB, exists := b[key]; !exists || valA != valB {
+			return false
+		}
+	}
 	return true
 }

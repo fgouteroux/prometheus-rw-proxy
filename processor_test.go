@@ -424,11 +424,11 @@ func Test_processTimeseries(t *testing.T) {
 	p := newProcessor(*cfg)
 	assert.Nil(t, err)
 
-	ten, err := p.processTimeseries(&testTS4)
+	ten, _, err := p.processTimeseries(&testTS4)
 	assert.Nil(t, err)
 	assert.Equal(t, "foobaz", ten)
 
-	ten, err = p.processTimeseries(&testTS3)
+	ten, _, err = p.processTimeseries(&testTS3)
 	assert.Nil(t, err)
 	assert.Equal(t, "default", ten)
 
@@ -436,7 +436,7 @@ func Test_processTimeseries(t *testing.T) {
 	p = newProcessor(*cfg)
 	assert.Nil(t, err)
 
-	_, err = p.processTimeseries(&testTS3)
+	_, _, err = p.processTimeseries(&testTS3)
 	assert.NotNil(t, err)
 }
 
@@ -467,12 +467,18 @@ func Test_createWriteRequests(t *testing.T) {
 	m, err := p.createWriteRequests(testWRQ)
 	assert.Nil(t, err)
 
+	// Extract writeRequest from the wrapper structure
+	mActual := make(map[string]*prompb.WriteRequest)
+	for tenant, wrWithRouting := range m {
+		mActual[tenant] = wrWithRouting.writeRequest
+	}
+
 	mExp := map[string]*prompb.WriteRequest{
 		"foobar": testWRQ1,
 		"foobaz": testWRQ2,
 	}
 
-	assert.Equal(t, mExp, m)
+	assert.Equal(t, mExp, mActual)
 }
 
 func Test_getClientIP(t *testing.T) {
@@ -693,7 +699,7 @@ func Test_HTTP2_Support(t *testing.T) {
 	assert.Equal(t, backend.URL, p.cfg.Target)
 
 	// Send a request through the processor
-	r := p.send("127.0.0.1", uuid.Must(uuid.NewRandom()), "test-tenant", testWRQ)
+	r := p.send("127.0.0.1", uuid.Must(uuid.NewRandom()), "test-tenant", backend.URL, testWRQ)
 
 	// Verify the request was successful
 	assert.Nil(t, r.err)
@@ -822,7 +828,7 @@ func Test_TLS_With_Auth(t *testing.T) {
 
 	// Send a request through the processor
 	reqID, _ := uuid.NewRandom()
-	r := p.send("127.0.0.1", reqID, "test-tenant", testWRQ)
+	r := p.send("127.0.0.1", reqID, "test-tenant", backend.URL, testWRQ)
 
 	// Verify the request was successful and auth was verified
 	assert.Nil(t, r.err)
@@ -1181,4 +1187,361 @@ tenant:
 	assert.NoError(t, cmd.Process.Signal(syscall.Signal(0)), "Proxy should still be running after failed reload")
 
 	t.Log("Invalid regex config test completed successfully")
+}
+
+// Test routing feature - findRoutingLabel
+func Test_findRoutingLabel(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Test with routing label configured
+	p.cfg.Routing.Label = "platform"
+
+	labels := []prompb.Label{
+		{Name: "__tenant__", Value: "test-tenant"},
+		{Name: "platform", Value: "prod"},
+		{Name: "job", Value: "test-job"},
+	}
+
+	value, idx := p.findRoutingLabel(labels, p.cfg.Routing.Label)
+	assert.Equal(t, "prod", value)
+	assert.Equal(t, 1, idx)
+
+	// Test with routing label not found
+	value, idx = p.findRoutingLabel(labels, "nonexistent")
+	assert.Equal(t, "", value)
+	assert.Equal(t, -1, idx)
+
+	// Test with empty routing label
+	value, idx = p.findRoutingLabel(labels, "")
+	assert.Equal(t, "", value)
+	assert.Equal(t, -1, idx)
+}
+
+// Test routing feature - getTargetURL
+func Test_getTargetURL(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Test without routing configured (should use default target)
+	targetURL := p.getTargetURL("")
+	assert.Equal(t, p.cfg.Target, targetURL)
+
+	// Test with routing configured but no target map
+	p.cfg.Routing.Label = "platform"
+	targetURL = p.getTargetURL("prod")
+	assert.Equal(t, p.cfg.Target, targetURL)
+
+	// Test with routing configured and target map
+	p.cfg.Routing.TargetMap = map[string]string{
+		"prod":    "http://prod-cortex:9091/receive",
+		"staging": "http://staging-cortex:9091/receive",
+		"sandbox": "http://sandbox-cortex:9091/receive",
+	}
+
+	// Test matching routing value
+	targetURL = p.getTargetURL("prod")
+	assert.Equal(t, "http://prod-cortex:9091/receive", targetURL)
+
+	targetURL = p.getTargetURL("staging")
+	assert.Equal(t, "http://staging-cortex:9091/receive", targetURL)
+
+	// Test non-matching routing value (should fallback to default)
+	targetURL = p.getTargetURL("unknown")
+	assert.Equal(t, p.cfg.Target, targetURL)
+
+	// Test empty routing value (should fallback to default)
+	targetURL = p.getTargetURL("")
+	assert.Equal(t, p.cfg.Target, targetURL)
+}
+
+// Test routing feature - processTimeseries with routing
+func Test_processTimeseries_with_routing(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Configure routing
+	p.cfg.Routing.Label = "platform"
+	p.cfg.Routing.LabelRemove = true
+
+	ts := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__tenant__", Value: "test-tenant"},
+			{Name: "platform", Value: "prod"},
+			{Name: "job", Value: "test-job"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err := p.processTimeseries(&ts)
+	assert.Nil(t, err)
+	assert.Equal(t, "test-tenant", tenant)
+	assert.Equal(t, "prod", routingValue)
+
+	// Verify platform label was removed
+	assert.Len(t, ts.Labels, 2)
+	for _, label := range ts.Labels {
+		assert.NotEqual(t, "platform", label.Name)
+	}
+}
+
+// Test routing feature - processTimeseries without routing
+func Test_processTimeseries_without_routing(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	ts := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__tenant__", Value: "test-tenant"},
+			{Name: "platform", Value: "prod"},
+			{Name: "job", Value: "test-job"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err := p.processTimeseries(&ts)
+	assert.Nil(t, err)
+	assert.Equal(t, "test-tenant", tenant)
+	assert.Equal(t, "", routingValue) // No routing configured
+
+	// Verify no labels were removed
+	assert.Len(t, ts.Labels, 3)
+}
+
+// Test routing feature - label removal with both routing and tenant
+func Test_processTimeseries_remove_both_labels(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Configure routing and tenant label removal
+	p.cfg.Routing.Label = "platform"
+	p.cfg.Routing.LabelRemove = true
+	p.cfg.Tenant.LabelRemove = true
+
+	ts := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "job", Value: "test-job"},
+			{Name: "__tenant__", Value: "test-tenant"},
+			{Name: "platform", Value: "prod"},
+			{Name: "instance", Value: "localhost:9090"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err := p.processTimeseries(&ts)
+	assert.Nil(t, err)
+	assert.Equal(t, "test-tenant", tenant)
+	assert.Equal(t, "prod", routingValue)
+
+	// Verify both labels were removed
+	assert.Len(t, ts.Labels, 2)
+	for _, label := range ts.Labels {
+		assert.NotEqual(t, "__tenant__", label.Name)
+		assert.NotEqual(t, "platform", label.Name)
+	}
+
+	// Verify remaining labels
+	foundJob := false
+	foundInstance := false
+	for _, label := range ts.Labels {
+		if label.Name == "job" {
+			foundJob = true
+		}
+		if label.Name == "instance" {
+			foundInstance = true
+		}
+	}
+	assert.True(t, foundJob, "job label should remain")
+	assert.True(t, foundInstance, "instance label should remain")
+}
+
+// Test routing feature - integration test with different target URLs
+func Test_routing_integration(t *testing.T) {
+	// Create mock backends for different environments
+	prodBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("prod-ok"))
+	}))
+	defer prodBackend.Close()
+
+	stagingBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("staging-ok"))
+	}))
+	defer stagingBackend.Close()
+
+	defaultBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("default-ok"))
+	}))
+	defer defaultBackend.Close()
+
+	// Create config with routing
+	configStr := `listen: 0.0.0.0:8080
+target: ` + defaultBackend.URL + `
+log_level: debug
+timeout: 5s
+
+tenant:
+  label: __tenant__
+  header: X-Scope-OrgID
+  default: default-tenant
+
+routing:
+  label: platform
+  label_remove: true
+  target_map:
+    prod: ` + prodBackend.URL + `
+    staging: ` + stagingBackend.URL
+
+	cfg, err := getConfigFromString(configStr)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Test prod routing
+	tsProd := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__tenant__", Value: "customer-a"},
+			{Name: "platform", Value: "prod"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err := p.processTimeseries(&tsProd)
+	require.Nil(t, err)
+	assert.Equal(t, "customer-a", tenant)
+	assert.Equal(t, "prod", routingValue)
+
+	targetURL := p.getTargetURL(routingValue)
+	assert.Equal(t, prodBackend.URL, targetURL)
+
+	// Test staging routing
+	tsStaging := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__tenant__", Value: "customer-b"},
+			{Name: "platform", Value: "staging"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err = p.processTimeseries(&tsStaging)
+	require.Nil(t, err)
+	assert.Equal(t, "customer-b", tenant)
+	assert.Equal(t, "staging", routingValue)
+
+	targetURL = p.getTargetURL(routingValue)
+	assert.Equal(t, stagingBackend.URL, targetURL)
+
+	// Test fallback to default
+	tsUnknown := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__tenant__", Value: "customer-c"},
+			{Name: "platform", Value: "unknown"},
+		},
+		Samples: []prompb.Sample{smpl1},
+	}
+
+	tenant, routingValue, err = p.processTimeseries(&tsUnknown)
+	require.Nil(t, err)
+	assert.Equal(t, "customer-c", tenant)
+	assert.Equal(t, "unknown", routingValue)
+
+	targetURL = p.getTargetURL(routingValue)
+	assert.Equal(t, defaultBackend.URL, targetURL)
+}
+
+// Test routing feature - createWriteRequests with routing
+func Test_createWriteRequests_with_routing(t *testing.T) {
+	configStr := `listen: 0.0.0.0:8080
+target: http://default:9091/receive
+log_level: debug
+timeout: 5s
+
+tenant:
+  label: __tenant__
+  default: default-tenant
+
+routing:
+  label: platform`
+
+	cfg, err := getConfigFromString(configStr)
+	require.Nil(t, err)
+
+	p := newProcessor(*cfg)
+
+	// Create write request with different routing values
+	wrq := &prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			{
+				Labels: []prompb.Label{
+					{Name: "__tenant__", Value: "tenant-a"},
+					{Name: "platform", Value: "prod"},
+				},
+				Samples: []prompb.Sample{smpl1},
+			},
+			{
+				Labels: []prompb.Label{
+					{Name: "__tenant__", Value: "tenant-b"},
+					{Name: "platform", Value: "staging"},
+				},
+				Samples: []prompb.Sample{smpl2},
+			},
+			{
+				Labels: []prompb.Label{
+					{Name: "__tenant__", Value: "tenant-a"},
+					{Name: "platform", Value: "prod"},
+				},
+				Samples: []prompb.Sample{smpl1},
+			},
+		},
+	}
+
+	m, err := p.createWriteRequests(wrq)
+	require.Nil(t, err)
+
+	// Should have 2 tenant groups
+	assert.Len(t, m, 2)
+
+	// Check tenant-a
+	tenantAReq, ok := m["tenant-a"]
+	require.True(t, ok)
+	assert.NotNil(t, tenantAReq.writeRequest)
+	assert.Equal(t, "prod", tenantAReq.routingValue)
+	assert.Len(t, tenantAReq.writeRequest.Timeseries, 2)
+
+	// Check tenant-b
+	tenantBReq, ok := m["tenant-b"]
+	require.True(t, ok)
+	assert.NotNil(t, tenantBReq.writeRequest)
+	assert.Equal(t, "staging", tenantBReq.routingValue)
+	assert.Len(t, tenantBReq.writeRequest.Timeseries, 1)
+}
+
+// Helper function to create config from string
+func getConfigFromString(configStr string) (*config, error) {
+	tmpfile, err := os.CreateTemp("", "config-*.yml")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmpfile.Name())
+
+	if _, err := tmpfile.Write([]byte(configStr)); err != nil {
+		return nil, err
+	}
+	if err := tmpfile.Close(); err != nil {
+		return nil, err
+	}
+
+	return configLoad(tmpfile.Name())
 }

@@ -258,7 +258,8 @@ func (p *processor) handleWrite(w http.ResponseWriter, r *http.Request) {
 		// If there's metadata - just accept the request and drop it
 		if len(wrReqIn.Metadata) > 0 {
 			if p.cfg.Metadata && p.cfg.Tenant.Default != "" {
-				result := p.send(clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, wrReqIn)
+				// For metadata, use the default target (no routing)
+				result := p.send(clientIP, reqID, tenantPrefix+p.cfg.Tenant.Default, p.cfg.Target, wrReqIn)
 				if result.err != nil {
 					http.Error(w, result.err.Error(), http.StatusInternalServerError)
 					log.Errorf("proc: src=%s req_id=%s: unable to proxy metadata: %s", clientIP, reqID, result.err)
@@ -328,12 +329,17 @@ func (p *processor) handleWrite(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[string]*prompb.WriteRequest, error) {
-	m := map[string]*prompb.WriteRequest{}
+type writeRequestWithRouting struct {
+	writeRequest *prompb.WriteRequest
+	routingValue string
+}
+
+func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[string]*writeRequestWithRouting, error) {
+	m := map[string]*writeRequestWithRouting{}
 	skippedCount := 0
 
 	for _, ts := range wrReqIn.Timeseries {
-		tenant, err := p.processTimeseries(&ts)
+		tenant, routingValue, err := p.processTimeseries(&ts)
 		if err != nil {
 			// Log the error but continue processing other timeseries
 			log.Debugf("proc: Skipping timeseries: %s", err)
@@ -354,13 +360,16 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 		if tenant == p.cfg.Tenant.DispatchAll {
 			for _, t := range p.cfg.Tenant.AllowList {
 				metricTimeseriesReceived.WithLabelValues(t).Inc()
-				wrReqOut, ok := m[t]
+				wrReqOutWithRouting, ok := m[t]
 				if !ok {
-					wrReqOut = &prompb.WriteRequest{}
-					m[t] = wrReqOut
+					wrReqOutWithRouting = &writeRequestWithRouting{
+						writeRequest: &prompb.WriteRequest{},
+						routingValue: routingValue,
+					}
+					m[t] = wrReqOutWithRouting
 				}
 
-				wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+				wrReqOutWithRouting.writeRequest.Timeseries = append(wrReqOutWithRouting.writeRequest.Timeseries, ts)
 			}
 			continue
 		}
@@ -373,13 +382,16 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 				metricTimeseriesReceived.WithLabelValues("").Inc()
 			}
 
-			wrReqOut, ok := m[t]
+			wrReqOutWithRouting, ok := m[t]
 			if !ok {
-				wrReqOut = &prompb.WriteRequest{}
-				m[t] = wrReqOut
+				wrReqOutWithRouting = &writeRequestWithRouting{
+					writeRequest: &prompb.WriteRequest{},
+					routingValue: routingValue,
+				}
+				m[t] = wrReqOutWithRouting
 			}
 
-			wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+			wrReqOutWithRouting.writeRequest.Timeseries = append(wrReqOutWithRouting.writeRequest.Timeseries, ts)
 		}
 	}
 
@@ -421,20 +433,23 @@ func (p *processor) marshal(wr *prompb.WriteRequest) ([]byte, error) {
 	return snappy.Encode(nil, b), nil
 }
 
-func (p *processor) dispatch(clientIP string, reqID uuid.UUID, tenantPrefix string, m map[string]*prompb.WriteRequest) []result {
+func (p *processor) dispatch(clientIP string, reqID uuid.UUID, tenantPrefix string, m map[string]*writeRequestWithRouting) []result {
 	var wg sync.WaitGroup
 	results := make([]result, len(m))
 
 	i := 0
-	for tenant, wrReq := range m {
+	for tenant, wrReqWithRouting := range m {
 		wg.Add(1)
 
-		go func(idx int, tenant string, wrReq *prompb.WriteRequest) {
+		go func(idx int, tenant string, wrReqWithRouting *writeRequestWithRouting) {
 			defer wg.Done()
 
-			r := p.send(clientIP, reqID, tenant, wrReq)
+			// Determine target URL based on routing value
+			targetURL := p.getTargetURL(wrReqWithRouting.routingValue)
+
+			r := p.send(clientIP, reqID, tenant, targetURL, wrReqWithRouting.writeRequest)
 			results[idx] = r
-		}(i, tenantPrefix+tenant, wrReq)
+		}(i, tenantPrefix+tenant, wrReqWithRouting)
 
 		i++
 	}
@@ -467,8 +482,44 @@ func (p *processor) findTenantSimple(labels []prompb.Label, configuredLabels []s
 	return "", -1
 }
 
-func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err error) {
-	tenant, idx := p.findTenantSimple(ts.Labels, p.cfg.Tenant.LabelList)
+func (p *processor) findRoutingLabel(labels []prompb.Label, routingLabel string) (value string, idx int) {
+	if routingLabel == "" {
+		return "", -1
+	}
+
+	for i, label := range labels {
+		if label.Name == routingLabel {
+			return label.Value, i
+		}
+	}
+	return "", -1
+}
+
+func (p *processor) getTargetURL(routingValue string) string {
+	// If no routing configured, use default target
+	if p.cfg.Routing.Label == "" || len(p.cfg.Routing.TargetMap) == 0 {
+		return p.cfg.Target
+	}
+
+	// If routing value is empty, use default target
+	if routingValue == "" {
+		return p.cfg.Target
+	}
+
+	// Lookup in target map
+	if targetURL, ok := p.cfg.Routing.TargetMap[routingValue]; ok {
+		return targetURL
+	}
+
+	// Fallback to default target
+	return p.cfg.Target
+}
+
+func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, routingValue string, err error) {
+	// Extract routing label first (before tenant, as we might remove it)
+	routingValue, routingIdx := p.findRoutingLabel(ts.Labels, p.cfg.Routing.Label)
+
+	tenant, tenantIdx := p.findTenantSimple(ts.Labels, p.cfg.Tenant.LabelList)
 
 	var dispatchAll bool
 	if tenant != "" && tenant == p.cfg.Tenant.DispatchAll {
@@ -479,10 +530,10 @@ func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err
 	if tenant != "" && strings.Contains(tenant, ",") {
 		for _, t := range strings.Split(tenant, ",") {
 			if len(p.cfg.Tenant.AllowList) > 0 && !slices.Contains(p.cfg.Tenant.AllowList, t) {
-				return "", fmt.Errorf("label(s) %v value '%s' not allowed: %v", p.cfg.Tenant.LabelList, t, ts)
+				return "", "", fmt.Errorf("label(s) %v value '%s' not allowed: %v", p.cfg.Tenant.LabelList, t, ts)
 			}
 			if t == "" {
-				return "", fmt.Errorf("label(s) %v value '%s' not allowed (empty): %v", p.cfg.Tenant.LabelList, t, ts)
+				return "", "", fmt.Errorf("label(s) %v value '%s' not allowed (empty): %v", p.cfg.Tenant.LabelList, t, ts)
 			}
 		}
 		dispatchAll = true
@@ -490,30 +541,66 @@ func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err
 
 	if !dispatchAll && tenant != "" && len(p.cfg.Tenant.AllowList) > 0 {
 		if !slices.Contains(p.cfg.Tenant.AllowList, tenant) {
-			return "", fmt.Errorf("label(s) %v value '%s' not allowed: %v", p.cfg.Tenant.LabelList, tenant, ts)
+			return "", "", fmt.Errorf("label(s) %v value '%s' not allowed: %v", p.cfg.Tenant.LabelList, tenant, ts)
 		}
 	}
 
 	if tenant == "" {
 		if p.cfg.Tenant.Default == "" {
-			return "", fmt.Errorf("label(s) %v not found in timeseries with labels: %v",
+			return "", "", fmt.Errorf("label(s) %v not found in timeseries with labels: %v",
 				p.cfg.Tenant.LabelList, ts)
 		}
 
-		return p.cfg.Tenant.Default, nil
+		tenant = p.cfg.Tenant.Default
 	}
 
-	if p.cfg.Tenant.LabelRemove && idx >= 0 {
+	// Remove labels if configured
+	// Note: We need to handle both removals carefully due to index shifting
+	labelsToRemove := []int{}
+
+	if p.cfg.Routing.LabelRemove && routingIdx >= 0 {
+		labelsToRemove = append(labelsToRemove, routingIdx)
+	}
+
+	if p.cfg.Tenant.LabelRemove && tenantIdx >= 0 {
+		labelsToRemove = append(labelsToRemove, tenantIdx)
+	}
+
+	// Sort indices in descending order to avoid index shifting issues
+	if len(labelsToRemove) > 0 {
+		// Remove duplicates and sort descending
+		uniqueIndices := make(map[int]bool)
+		for _, idx := range labelsToRemove {
+			uniqueIndices[idx] = true
+		}
+
+		sortedIndices := make([]int, 0, len(uniqueIndices))
+		for idx := range uniqueIndices {
+			sortedIndices = append(sortedIndices, idx)
+		}
+
+		// Sort descending
+		for i := 0; i < len(sortedIndices); i++ {
+			for j := i + 1; j < len(sortedIndices); j++ {
+				if sortedIndices[i] < sortedIndices[j] {
+					sortedIndices[i], sortedIndices[j] = sortedIndices[j], sortedIndices[i]
+				}
+			}
+		}
+
+		// Remove in descending order to maintain correct indices
 		// Order is important. See:
 		// https://github.com/thanos-io/thanos/issues/6452
 		// https://github.com/prometheus/prometheus/issues/11505
-		ts.Labels = removeOrdered(ts.Labels, idx)
+		for _, idx := range sortedIndices {
+			ts.Labels = removeOrdered(ts.Labels, idx)
+		}
 	}
 
-	return tenant, nil
+	return tenant, routingValue, nil
 }
 
-func (p *processor) send(clientIP string, reqID uuid.UUID, tenant string, wr *prompb.WriteRequest) result {
+func (p *processor) send(clientIP string, reqID uuid.UUID, tenant string, targetURL string, wr *prompb.WriteRequest) result {
 	start := time.Now()
 	r := result{tenant: tenant}
 
@@ -523,7 +610,7 @@ func (p *processor) send(clientIP string, reqID uuid.UUID, tenant string, wr *pr
 		return r
 	}
 
-	req, err := http.NewRequest(http.MethodPost, p.cfg.Target, bytes.NewReader(buf))
+	req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(buf))
 	if err != nil {
 		r.err = err
 		return r

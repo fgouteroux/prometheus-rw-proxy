@@ -191,9 +191,27 @@ tenant:
     - tenant-group1
     - tenant-group2
 
+# Optional: Route timeseries to different remote write URLs based on label value
+routing:
+  # Label name to determine target URL (e.g., platform, env, region)
+  # env: PRWPROXY_ROUTING_LABEL
+  label: platform
+
+  # Whether to remove the routing label from timeseries before forwarding
+  # env: PRWPROXY_ROUTING_LABEL_REMOVE
+  label_remove: true
+
+  # Map of label values to target URLs
+  # If label value is not in this map, falls back to default target
+  # Note: target_map cannot be configured via environment variables
+  target_map:
+    sandbox: http://sandbox-cortex:9091/receive
+    preprod: http://preprod-cortex:9091/receive
+    prod: http://prod-cortex:9091/receive
+
 ```
 
-Config could be reloaded with a SIGHUP but only for tenant config:
+Config could be reloaded with a SIGHUP but only for tenant and routing config:
 ```
 kill -HUP $(pgrep -f prometheus-rw-proxy)
 ```
@@ -224,4 +242,98 @@ scrape_configs:
 ```
 
 This would result in `job1` metrics ending up in the `foobar` tenant in Cortex/Mimir and `job2` in `deadbeef`.
+
+## Routing Feature
+
+The routing feature enables sending timeseries to different remote write URLs based on a label value, while still applying tenant ID logic for HTTP headers.
+
+### How It Works
+
+**Two-level routing:**
+1. **Routing label** → Determines the **target URL**
+2. **Tenant label** → Determines the **HTTP header value**
+
+### Example Configuration
+
+```yaml
+# Default target (used when routing is not configured or no match)
+target: http://default-cortex:9091/receive
+
+tenant:
+  label: __tenant__
+  header: X-Scope-OrgID
+  label_remove: true
+
+routing:
+  label: platform
+  label_remove: true
+  target_map:
+    sandbox: http://sandbox-cortex:9091/receive
+    preprod: http://preprod-cortex:9091/receive
+    prod: http://prod-cortex:9091/receive
+```
+
+### Example Flow
+
+**Input timeseries:**
+```
+{__tenant__="customer-a", platform="prod", metric_name="cpu_usage", ...}
+```
+
+**Processing:**
+1. Extract `platform` label → value is `prod`
+2. Lookup in `target_map` → URL is `http://prod-cortex:9091/receive`
+3. Extract `__tenant__` label → value is `customer-a`
+4. Remove routing and tenant labels (if configured)
+5. **Send to** `http://prod-cortex:9091/receive` **with header** `X-Scope-OrgID: customer-a`
+
+### Fallback Behavior
+
+- **No routing configured**: Uses default `target` for all requests
+- **Routing label not found**: Falls back to default `target`
+- **Routing label value not in target_map**: Falls back to default `target`
+
+### Use Cases
+
+**Environment-based routing:**
+```yaml
+routing:
+  label: env
+  target_map:
+    dev: http://dev-cluster:9091/receive
+    staging: http://staging-cluster:9091/receive
+    prod: http://prod-cluster:9091/receive
+```
+
+**Region-based routing:**
+```yaml
+routing:
+  label: region
+  target_map:
+    us-east: http://us-east-cortex:9091/receive
+    us-west: http://us-west-cortex:9091/receive
+    eu-west: http://eu-west-cortex:9091/receive
+```
+
+**Combined with tenant regex matching:**
+```yaml
+tenant:
+  label: __tenant__
+  label_value_matcher:
+    - name: premium-customers
+      regex: premium-.*
+    - name: standard-customers
+      regex: standard-.*
+
+routing:
+  label: platform
+  target_map:
+    sandbox: http://sandbox-mimir:9009/api/v1/push
+    prod: http://prod-mimir:9009/api/v1/push
+```
+
+A timeseries with `{__tenant__="premium-abc", platform="prod"}` would:
+- Match regex → tenant becomes `premium-customers`
+- Lookup routing → URL becomes `http://prod-mimir:9009/api/v1/push`
+- Set header: `X-Scope-OrgID: premium-customers`
 

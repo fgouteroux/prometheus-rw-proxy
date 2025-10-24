@@ -74,6 +74,12 @@ type config struct {
 		AllowList          []string       `yaml:"allow_list"`
 	} `yaml:"tenant"`
 
+	Routing struct {
+		Label       string            `yaml:"label"`
+		LabelRemove bool              `yaml:"label_remove"`
+		TargetMap   map[string]string `yaml:"target_map"`
+	} `yaml:"routing"`
+
 	// For testing
 	testListener net.Listener
 	testClient   *http.Client
@@ -198,6 +204,10 @@ func configLoad(file string) (*config, error) {
 	cfg.Tenant.Default = getEnv("PRWPROXY_TENANT_DEFAULT", cfg.Tenant.Default)
 	cfg.Tenant.DispatchAll = getEnv("PRWPROXY_TENANT_DISPATCH_ALL", cfg.Tenant.DispatchAll)
 	cfg.Tenant.AcceptAll = getEnvBool("PRWPROXY_TENANT_ACCEPT_ALL", cfg.Tenant.AcceptAll)
+
+	// Routing settings
+	cfg.Routing.Label = getEnv("PRWPROXY_ROUTING_LABEL", cfg.Routing.Label)
+	cfg.Routing.LabelRemove = getEnvBool("PRWPROXY_ROUTING_LABEL_REMOVE", cfg.Routing.LabelRemove)
 
 	// Set defaults
 	if cfg.Listen == "" {

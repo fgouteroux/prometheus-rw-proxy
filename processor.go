@@ -365,19 +365,22 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 			continue
 		}
 
-		if p.cfg.MetricsIncludeTenant {
-			metricTimeseriesReceived.WithLabelValues(tenant).Inc()
-		} else {
-			metricTimeseriesReceived.WithLabelValues("").Inc()
-		}
+		// if tenant value match is a list, append timeserie
+		for _, t := range strings.Split(tenant, ",") {
+			if p.cfg.MetricsIncludeTenant {
+				metricTimeseriesReceived.WithLabelValues(t).Inc()
+			} else {
+				metricTimeseriesReceived.WithLabelValues("").Inc()
+			}
 
-		wrReqOut, ok := m[tenant]
-		if !ok {
-			wrReqOut = &prompb.WriteRequest{}
-			m[tenant] = wrReqOut
-		}
+			wrReqOut, ok := m[t]
+			if !ok {
+				wrReqOut = &prompb.WriteRequest{}
+				m[t] = wrReqOut
+			}
 
-		wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+			wrReqOut.Timeseries = append(wrReqOut.Timeseries, ts)
+		}
 	}
 
 	if skippedCount > 0 {
@@ -469,6 +472,19 @@ func (p *processor) processTimeseries(ts *prompb.TimeSeries) (tenant string, err
 
 	var dispatchAll bool
 	if tenant != "" && tenant == p.cfg.Tenant.DispatchAll {
+		dispatchAll = true
+	}
+
+	// dispatch to more than one tenant
+	if tenant != "" && strings.Contains(tenant, ",") {
+		for _, t := range strings.Split(tenant, ",") {
+			if len(p.cfg.Tenant.AllowList) > 0 && !slices.Contains(p.cfg.Tenant.AllowList, t) {
+				return "", fmt.Errorf("label(s) %v value '%s' not allowed: %v", p.cfg.Tenant.LabelList, t, ts)
+			}
+			if t == "" {
+				return "", fmt.Errorf("label(s) %v value '%s' not allowed (empty): %v", p.cfg.Tenant.LabelList, t, ts)
+			}
+		}
 		dispatchAll = true
 	}
 

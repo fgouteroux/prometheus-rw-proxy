@@ -375,7 +375,10 @@ func (p *processor) createWriteRequests(wrReqIn *prompb.WriteRequest) (map[strin
 		}
 
 		// if tenant value match is a list, append timeserie
-		for _, t := range strings.Split(tenant, ",") {
+		tenants := strings.Split(tenant, ",")
+		slices.Sort(tenants)
+		tenants = slices.Compact(tenants)
+		for _, t := range tenants {
 			if p.cfg.MetricsIncludeTenant {
 				metricTimeseriesReceived.WithLabelValues(t).Inc()
 			} else {

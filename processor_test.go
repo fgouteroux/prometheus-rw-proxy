@@ -1545,3 +1545,34 @@ func getConfigFromString(configStr string) (*config, error) {
 
 	return configLoad(tmpfile.Name())
 }
+
+func Test_marshal_returns_right_sized_buffer(t *testing.T) {
+	p := &processor{}
+
+	wr := &prompb.WriteRequest{}
+	for i := 0; i < 2000; i++ {
+		wr.Timeseries = append(wr.Timeseries, prompb.TimeSeries{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "container_memory_working_set_bytes"},
+				{Name: "namespace", Value: "tenant-" + strings.Repeat("x", i%7)},
+				{Name: "pod", Value: uuid.NewString()},
+			},
+			Samples: []prompb.Sample{{Value: float64(i), Timestamp: int64(i)}},
+		})
+	}
+
+	for i := 0; i < 3; i++ { // exercise the buffer pool reuse
+		buf, err := p.marshal(wr)
+		require.NoError(t, err)
+
+		// The result must not keep the uncompressed-sized snappy scratch buffer alive.
+		assert.Equal(t, len(buf), cap(buf))
+		assert.Less(t, cap(buf), wr.Size())
+
+		decoded, err := snappy.Decode(nil, buf)
+		require.NoError(t, err)
+		got := &prompb.WriteRequest{}
+		require.NoError(t, proto.Unmarshal(decoded, got))
+		assert.Equal(t, wr.Timeseries, got.Timeseries)
+	}
+}

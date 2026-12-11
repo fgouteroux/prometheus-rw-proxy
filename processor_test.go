@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -1571,4 +1572,81 @@ func Test_marshal_returns_right_sized_buffer(t *testing.T) {
 		require.NoError(t, proto.Unmarshal(decoded, got))
 		assert.Equal(t, wr.Timeseries, got.Timeseries)
 	}
+}
+
+func Test_max_inflight_requests(t *testing.T) {
+	// Upstream that blocks until released, to keep requests in flight.
+	unblock := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-unblock
+		sinkHandler(w, r)
+	}))
+	defer backend.Close()
+
+	cfg, err := getConfig(testConfig)
+	require.NoError(t, err)
+	cfg.Target = backend.URL
+	cfg.Timeout = 5 * time.Second
+	cfg.MaxInflightRequests = 1
+
+	p := newProcessor(*cfg)
+	srv := httptest.NewServer(http.HandlerFunc(p.handleWrite))
+	defer srv.Close()
+
+	body, err := p.marshal(testWRQ)
+	require.NoError(t, err)
+	post := func() (int, string, error) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL, bytes.NewReader(body))
+		if err != nil {
+			return 0, "", err
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		_, copyErr := io.Copy(io.Discard, resp.Body)
+		if err := errors.Join(copyErr, resp.Body.Close()); err != nil {
+			return 0, "", err
+		}
+		return resp.StatusCode, resp.Header.Get("Retry-After"), nil
+	}
+
+	// First request takes the only slot and waits for upstream.
+	type res struct {
+		code int
+		err  error
+	}
+	first := make(chan res, 1)
+	go func() {
+		code, _, err := post()
+		first <- res{code, err}
+	}()
+	require.Eventually(t, func() bool { return len(p.inflight) == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// Second request is rejected immediately, with a Retry-After hint.
+	code, retryAfter, err := post()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "1", retryAfter)
+
+	// Releasing upstream completes the first request and frees the slot.
+	close(unblock)
+	r := <-first
+	require.NoError(t, r.err)
+	assert.Equal(t, http.StatusOK, r.code)
+	assert.Equal(t, 0, len(p.inflight))
+
+	code, retryAfter, err = post()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, retryAfter)
+}
+
+func Test_max_inflight_requests_disabled_by_default(t *testing.T) {
+	cfg, err := getConfig(testConfig)
+	require.NoError(t, err)
+	p := newProcessor(*cfg)
+	assert.Nil(t, p.inflight)
+	assert.True(t, p.acquireInflight())
+	p.releaseInflight()
 }

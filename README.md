@@ -98,9 +98,19 @@ idle_timeout: 60s
 # env: PRWPROXY_TIMEOUT_SHUTDOWN
 timeout_shutdown: 10s
 
-# Max number of parallel incoming HTTP requests to handle
+# Max number of concurrent HTTP/2 streams per client connection (only used when enable_http2 is true).
+# This is not a global limit: use max_inflight_requests for that.
 # env: PRWPROXY_CONCURRENCY
 concurrency: 10
+
+# Max number of write requests processed at the same time, from reception to response.
+# Extra requests are rejected immediately with HTTP 503 and "Retry-After: 1" (before reading the
+# body), so that Prometheus backs off and retries instead of the proxy buffering them in memory.
+# 503 is used rather than 429 because Prometheus only retries 429 when retry_on_http_429 is enabled.
+# Memory used by in-flight requests is bounded by roughly this value times the cost of one batch.
+# 0 disables the limit.
+# env: PRWPROXY_MAX_INFLIGHT_REQUESTS
+max_inflight_requests: 0
 
 # Whether to forward metrics metadata from Prometheus to Cortex/Mimir
 # Since metadata requests have no timeseries in them - we cannot divide them into tenants

@@ -424,16 +424,51 @@ func (p *processor) unmarshal(b []byte) (*prompb.WriteRequest, error) {
 	return req, nil
 }
 
+// marshalBufPool holds scratch buffers for the protobuf and snappy encodings.
+var marshalBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64*1024)
+		return &b
+	},
+}
+
+func getMarshalBuf(size int) *[]byte {
+	bp, ok := marshalBufPool.Get().(*[]byte)
+	if !ok {
+		b := make([]byte, 0, size)
+		bp = &b
+	}
+	if cap(*bp) < size {
+		*bp = make([]byte, size)
+	}
+	*bp = (*bp)[:size]
+	return bp
+}
+
+// marshal returns the snappy-compressed protobuf of wr.
+//
+// snappy.Encode allocates a destination of MaxEncodedLen(len(src)) (~ the
+// uncompressed size) and returns a sub-slice of it: keeping that result alive
+// during the upstream round trip retains the whole uncompressed-sized buffer.
+// Encode into pooled scratch buffers and return a right-sized copy instead.
 func (p *processor) marshal(wr *prompb.WriteRequest) ([]byte, error) {
-	b := make([]byte, wr.Size())
+	size := wr.Size()
+	raw := getMarshalBuf(size)
+	defer marshalBufPool.Put(raw)
 
 	// Marshal to Protobuf
-	if _, err := wr.MarshalTo(b); err != nil {
+	if _, err := wr.MarshalTo(*raw); err != nil {
 		return nil, err
 	}
 
 	// Compress with Snappy
-	return snappy.Encode(nil, b), nil
+	enc := getMarshalBuf(snappy.MaxEncodedLen(size))
+	defer marshalBufPool.Put(enc)
+	compressed := snappy.Encode(*enc, *raw)
+
+	out := make([]byte, len(compressed))
+	copy(out, compressed)
+	return out, nil
 }
 
 func (p *processor) dispatch(clientIP string, reqID uuid.UUID, tenantPrefix string, m map[string]*writeRequestWithRouting) []result {

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -26,7 +25,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/prompb"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/net/http2"
 )
 
 const metricsNamespace = "prometheus_rw_proxy"
@@ -106,16 +104,13 @@ func newProcessor(c config) *processor {
 		TLSHandshakeTimeout: 10 * time.Second,
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   true,
+		Protocols:           httpProtocols(),
 	}
 
 	// For testing - if testClient is provided, use it
 	if c.testClient != nil {
 		p.cli = c.testClient
 	} else {
-		if err := http2.ConfigureTransport(transport); err != nil {
-			log.Warnf("Failed to configure HTTP/2 transport: %v", err)
-		}
-
 		p.cli = &http.Client{
 			Transport: transport,
 			Timeout:   c.Timeout,
@@ -140,10 +135,9 @@ func newProcessor(c config) *processor {
 
 	// Configure HTTP/2 for server only if enabled
 	if c.EnableHTTP2 {
-		if err := http2.ConfigureServer(p.srv, &http2.Server{
-			MaxConcurrentStreams: safeUint32(c.Concurrency),
-		}); err != nil {
-			log.Warnf("Failed to configure HTTP/2 server: %v", err)
+		p.srv.Protocols = httpProtocols()
+		p.srv.HTTP2 = &http.HTTP2Config{
+			MaxConcurrentStreams: c.Concurrency,
 		}
 	}
 
@@ -700,12 +694,10 @@ func (p *processor) close() error {
 	return p.srv.Shutdown(ctx)
 }
 
-func safeUint32(v int) uint32 {
-	if v <= 0 {
-		return 0
-	}
-	if v > math.MaxUint32 {
-		return math.MaxUint32
-	}
-	return uint32(v)
+// httpProtocols enables HTTP/1.1 and HTTP/2 (over TLS).
+func httpProtocols() *http.Protocols {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	return protocols
 }

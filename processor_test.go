@@ -29,7 +29,6 @@ import (
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -673,11 +672,8 @@ func Test_HTTP2_Support(t *testing.T) {
 			InsecureSkipVerify: true, // For testing with self-signed certs
 		},
 		ForceAttemptHTTP2: true,
+		Protocols:         httpProtocols(),
 	}
-
-	// Configure HTTP/2
-	err = http2.ConfigureTransport(transport)
-	assert.Nil(t, err)
 
 	testClient := &http.Client{
 		Transport: transport,

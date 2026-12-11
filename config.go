@@ -53,6 +53,11 @@ type config struct {
 	MaxConnsPerHost    int           `yaml:"max_conns_per_host"`
 	MaxRequestBodySize int           `yaml:"max_request_body_size"`
 
+	// MaxInflightRequests caps the number of write requests processed at the
+	// same time (from reception to response). Extra requests are rejected with
+	// HTTP 503 so that clients back off and retry. 0 disables the limit.
+	MaxInflightRequests int `yaml:"max_inflight_requests"`
+
 	Auth struct {
 		Egress struct {
 			Username string `yaml:"username"`
@@ -187,6 +192,7 @@ func configLoad(file string) (*config, error) {
 	cfg.MaxConnDuration = getEnvDuration("PRWPROXY_MAX_CONN_DURATION", cfg.MaxConnDuration)
 	cfg.MaxConnsPerHost = getEnvInt("PRWPROXY_MAX_CONNS_PER_HOST", cfg.MaxConnsPerHost)
 	cfg.MaxRequestBodySize = getEnvInt("PRWPROXY_MAX_REQUEST_BODY_SIZE", cfg.MaxRequestBodySize)
+	cfg.MaxInflightRequests = getEnvInt("PRWPROXY_MAX_INFLIGHT_REQUESTS", cfg.MaxInflightRequests)
 
 	// Auth settings
 	cfg.Auth.Egress.Username = getEnv("PRWPROXY_AUTH_EGRESS_USERNAME", cfg.Auth.Egress.Username)

@@ -69,6 +69,16 @@ var (
 		Name:      "timeseries_requests_total",
 		Help:      "The total number of tenant-specific timeseries writes.",
 	}, []string{"tenant"})
+	metricInflightRequests = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricsNamespace,
+		Name:      "inflight_requests",
+		Help:      "The number of write requests currently being processed.",
+	})
+	metricRequestsRejected = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Name:      "requests_rejected_total",
+		Help:      "The total number of write requests rejected because max_inflight_requests was reached.",
+	})
 )
 
 type result struct {
@@ -86,6 +96,9 @@ type processor struct {
 	cli *http.Client
 
 	shuttingDown uint32
+
+	// inflight is a semaphore bounding concurrent write requests (nil = unlimited).
+	inflight chan struct{}
 
 	auth struct {
 		egressHeader string
@@ -139,6 +152,10 @@ func newProcessor(c config) *processor {
 		p.srv.HTTP2 = &http.HTTP2Config{
 			MaxConcurrentStreams: c.Concurrency,
 		}
+	}
+
+	if c.MaxInflightRequests > 0 {
+		p.inflight = make(chan struct{}, c.MaxInflightRequests)
 	}
 
 	if c.Auth.Egress.Username != "" {
@@ -206,6 +223,18 @@ func (p *processor) getClientIP(r *http.Request) string {
 }
 
 func (p *processor) handleWrite(w http.ResponseWriter, r *http.Request) {
+	// Reject before reading the body when too many requests are in flight:
+	// queueing them would only grow memory while upstream is slow.
+	if !p.acquireInflight() {
+		metricRequestsRejected.Inc()
+		log.Debugf("proc: src=%s: max_inflight_requests (%d) reached, rejecting", p.getClientIP(r), p.cfg.MaxInflightRequests)
+		// Prometheus retries 5xx and honours Retry-After (429 is only retried with retry_on_http_429).
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many in-flight requests", http.StatusServiceUnavailable)
+		return
+	}
+	defer p.releaseInflight()
+
 	// Check request size limit if configured
 	if p.cfg.MaxRequestBodySize > 0 && r.ContentLength > int64(p.cfg.MaxRequestBodySize) {
 		http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
@@ -321,6 +350,26 @@ func (p *processor) handleWrite(w http.ResponseWriter, r *http.Request) {
 	// Pass back max status code from upstream response
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
+}
+
+// acquireInflight reserves a slot for a write request without waiting.
+func (p *processor) acquireInflight() bool {
+	if p.inflight != nil {
+		select {
+		case p.inflight <- struct{}{}:
+		default:
+			return false
+		}
+	}
+	metricInflightRequests.Inc()
+	return true
+}
+
+func (p *processor) releaseInflight() {
+	metricInflightRequests.Dec()
+	if p.inflight != nil {
+		<-p.inflight
+	}
 }
 
 type writeRequestWithRouting struct {
